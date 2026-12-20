@@ -7,6 +7,15 @@
 work without burning through the model's inference budget. Every request's latency and status
 are recorded.
 
+Two details keep the measurement honest. A short **warm-up** (one ``/health``, one ``/chat``,
+not counted) means the first instance exists and has the model loaded before load arrives.
+And clients start on a **ramp** (``--ramp`` seconds apart, default 0.5) rather than all at
+once: each client's first request is the ``/chat`` that creates its session, and twenty of
+those at t=0 against a service scaling from zero is a thundering herd — the overflow is turned
+away with 429s, and a client whose first ``/chat`` failed then 404s on every history read until
+its next ``/chat``, which is how a brief burst becomes a 30 % error rate. The first ``/chat`` is
+also retried twice if it is turned away; every attempt is counted.
+
 Then the script asks **Cloud Monitoring** what Cloud Run did about it: the maximum value of
 ``run.googleapis.com/container/instance_count`` for the service over the test window. With
 ``max_instance_request_concurrency = 5`` in main.tf and 20 concurrent clients, you should see
@@ -52,13 +61,31 @@ def _one(url: str, body: dict | None = None) -> tuple[int, float]:
         return 0, time.perf_counter() - t0
 
 
-def _client(base: str, deadline: float, out: list, lock: threading.Lock, cid: int) -> None:
+def _client(base: str, deadline: float, out: list, lock: threading.Lock, cid: int,
+            ramp: float = 0.5) -> None:
+    # Stagger the start: client N waits N * ramp seconds. Without this, every client's first
+    # request — the /chat that creates its session — lands at t=0, twenty inference calls
+    # against a service that is still scaling from zero. That burst is what saturates the
+    # request queue (429s), and a failed first /chat then cascades: the session was never
+    # created, so every history read 404s until the next /chat. Ramping is what a real client
+    # population looks like anyway.
+    time.sleep(cid * ramp)
     session = f"load-{cid}-{uuid.uuid4().hex[:4]}"
     i = 0
     while time.time() < deadline:
         if i % 25 == 0:
             status, dt = _one(f"{base}/chat", {"session_id": session, "message": "the king and his crown"})
             kind = "chat"
+            # The very first /chat creates the session. If it was turned away (429/503 while the
+            # service scales), retry a couple of times rather than letting 24 history reads 404
+            # for a session that does not exist. Every attempt is recorded, failures included.
+            tries = 0
+            while i == 0 and status != 200 and tries < 2 and time.time() < deadline:
+                with lock:
+                    out.append((kind, status, dt))
+                time.sleep(2.0)
+                status, dt = _one(f"{base}/chat", {"session_id": session, "message": "the king and his crown"})
+                tries += 1
         elif i % 2 == 0:
             status, dt = _one(f"{base}/health")
             kind = "health"
@@ -116,17 +143,31 @@ def main(argv=None) -> int:
     ap.add_argument("--seconds", type=int, default=120)
     ap.add_argument("--service", default="chat-tf", help="Cloud Run service name (var.service_name)")
     ap.add_argument("--settle", type=int, default=120, help="seconds to wait for Monitoring before querying")
+    ap.add_argument("--ramp", type=float, default=0.5,
+                    help="seconds between client start-ups (20 clients x 0.5 = a 10 s ramp, not a burst)")
     a = ap.parse_args(argv)
     base = a.url.rstrip("/")
     project = subprocess.run(["gcloud", "config", "get-value", "project"],
                              capture_output=True, text=True).stdout.strip()
 
-    print(f"load test: {a.clients} clients x {a.seconds}s against {base}", flush=True)
+    # Warm-up, not counted: one /health and one /chat so at least one instance exists and has
+    # the model loaded before the clients arrive. A load test measures how the service scales
+    # under load, not how long a cold container takes to download model.safetensors.
+    print("warm-up: one /health and one /chat (not counted)...", flush=True)
+    _one(f"{base}/health")
+    status, dt = _one(f"{base}/chat", {"session_id": f"warmup-{uuid.uuid4().hex[:4]}", "message": "hello"})
+    print(f"  warm-up /chat -> {status} in {dt:.1f}s", flush=True)
+    if status != 200:
+        print("  warning: the service is not answering /chat before any load is applied — "
+              "fix that first (check `terraform output chat_url` and the service logs)", flush=True)
+
+    print(f"load test: {a.clients} clients x {a.seconds}s against {base} "
+          f"(ramp {a.ramp}s/client)", flush=True)
     results: list = []
     lock = threading.Lock()
     start = datetime.now(timezone.utc)
     deadline = time.time() + a.seconds
-    threads = [threading.Thread(target=_client, args=(base, deadline, results, lock, i), daemon=True)
+    threads = [threading.Thread(target=_client, args=(base, deadline, results, lock, i, a.ramp), daemon=True)
                for i in range(a.clients)]
     for t in threads:
         t.start()

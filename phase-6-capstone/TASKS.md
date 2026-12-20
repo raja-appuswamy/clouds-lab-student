@@ -322,9 +322,27 @@ python phase-6-capstone/make_report.py loadtest
 
 (`CHAT_URL` is `terraform output -raw chat_url`; the agent can run this too — it is read-only
 against the service.) Twenty clients for two minutes against the cheap endpoints (one `/chat`
-in twenty-five). The script records latency percentiles and error rate, then waits and asks
-**Cloud Monitoring** for the peak `instance_count` of your service over the window. You want
-≥ 2 — with concurrency 5 and twenty clients, Cloud Run has to scale out.
+in twenty-five). The script warms the service with one uncounted `/chat`, starts the clients
+on a short ramp rather than all at once, records latency percentiles and error rate, then
+waits and asks **Cloud Monitoring** for the peak `instance_count` of your service over the
+window. You want ≥ 2 — with concurrency 5 and twenty clients, Cloud Run has to scale out.
+
+**If the error rate is high, read the errors before tuning anything.** The failure mode is
+almost always the same: a client's first request is the `/chat` that creates its session; if
+that one is turned away with a 429 while the service is still scaling, every later history read
+for that session 404s until its next `/chat`, so a few burst failures become a 30 % error rate.
+The fixes are capacity and arrival shape, not inference speed:
+
+- `max_instance_request_concurrency` may be anything **up to 10** (the static test checks
+  `≤ 10`); 3 instances × 10 = 30 slots comfortably holds 20 clients, where 3 × 5 = 15 does not.
+- `--clients` is yours to choose; the report needs ≥ 500 requests and a peak of ≥ 2 instances,
+  which 12 clients at concurrency 5 already force.
+- `--ramp` spaces client start-ups (default 0.5 s); lengthen it if your service cold-starts
+  slowly.
+
+Rewriting the container's inference to be faster is allowed but is the wrong lever — the test
+measures whether the platform scales out under load, and a model that answers faster just
+hides the question.
 
 **Record now.** In `phase6_postmortem.md`: the section-1 numbers, copied from
 `submission/phase6_loadtest.json` rather than retyped, and `elasticity_explanation`.
